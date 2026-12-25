@@ -113,6 +113,90 @@ class TestWatchdog(unittest.TestCase):
         self.assertTrue(len(recovered) > 0)
 
 
+    def test_event_snapshots_stay_detached_and_observers_isolated(self):
+        store = HeartbeatStore()
+        watchdog = Watchdog(store)
+        events, notified = [], []
+
+        def mutation(event):
+            event.agent.status = AgentStatus.DEAD
+            event.agent.tags["zone"] = "mutated"
+            event.agent.last_payload.metadata["nested"] = ["mutated"]
+
+        class MutatingNotifier:
+            notify = staticmethod(mutation)
+
+        class RecordingNotifier:
+            notify = staticmethod(notified.append)
+
+        watchdog.add_listener(mutation).add_listener(events.append)
+        watchdog.add_notifier(MutatingNotifier()).add_notifier(RecordingNotifier())
+        from datetime import datetime, timezone
+        when = datetime(2026, 12, 25, tzinfo=timezone.utc)
+        payload = HeartbeatPayload(id="worker", seq=1, ttl_sec=.1, grace_sec=.1,
+                                   tags={"zone": "a"}, metrics={"nested": {"progress": 1}}, metadata={"nested": ["one"], "when": when})
+        live = watchdog.record_ping(payload)
+        payload.metrics["nested"]["progress"] = 999
+        payload.metadata["nested"][0] = "caller mutation"
+        live.last_ping_at = time.time() - 1
+        watchdog.check_liveness()
+        watchdog.record_ping(HeartbeatPayload(id="worker", seq=2, tags={"zone": "b"}, metadata={"nested": ["two"]}))
+        for observed in (events, notified):
+            self.assertEqual([(e.type, e.agent.status.value, e.agent.seq) for e in observed], [
+                ("agent:registered", "HEALTHY", 1), ("agent:dead", "DEAD", 1), ("agent:recovered", "HEALTHY", 2)])
+            self.assertEqual(observed[1].agent.last_payload.metadata, {"nested": ["one"], "when": when})
+            self.assertEqual(observed[1].agent.last_payload.metrics["nested"]["progress"], 1)
+            self.assertEqual(observed[1].agent.tags["zone"], "a")
+            self.assertEqual(observed[1].agent.history[-1].to_status, AgentStatus.DEAD)
+            self.assertEqual(observed[1].agent.consecutive_misses, 1)
+            self.assertEqual(observed[2].agent.history[-1].to_status, AgentStatus.HEALTHY)
+        self.assertIs(live, store.get("worker"))
+        self.assertEqual((live.status, live.seq, live.tags["zone"]), (AgentStatus.HEALTHY, 2, "b"))
+
+    def test_observer_callback_runs_outside_store_lock_and_can_reenter(self):
+        import threading
+        store = HeartbeatStore()
+        watchdog = Watchdog(store)
+        observed, thread_finished = [], []
+
+        def competing_heartbeat(event):
+            if event.type != "agent:registered":
+                return
+            worker = threading.Thread(target=lambda: watchdog.record_ping(HeartbeatPayload(id="worker", seq=2, tags={"zone": "b"})))
+            worker.start()
+            worker.join(timeout=1)
+            thread_finished.append(not worker.is_alive())
+            event.agent.tags["zone"] = "observer mutation"
+
+        watchdog.add_listener(competing_heartbeat).add_listener(observed.append)
+        live = watchdog.record_ping(HeartbeatPayload(id="worker", seq=1, tags={"zone": "a"}))
+        self.assertEqual(thread_finished, [True])
+        self.assertEqual((observed[0].agent.seq, observed[0].agent.tags["zone"]), (1, "a"))
+        self.assertEqual((live.seq, live.tags["zone"]), (2, "b"))
+        watchdog.deregister("worker")
+        watchdog.record_ping(HeartbeatPayload(id="worker", seq=3))
+        self.assertEqual(next(e for e in observed if e.type == "agent:deregistered").agent.status, AgentStatus.DEREGISTERED)
+
+    def test_opaque_metadata_rejected_without_liveness_update(self):
+        store = HeartbeatStore()
+        watchdog = Watchdog(store)
+        events = []
+        watchdog.add_listener(events.append)
+        live = watchdog.record_ping(HeartbeatPayload(id="worker", seq=1))
+        old_time = live.last_ping_at
+        cyclic = {}
+        cyclic["self"] = cyclic
+        for metadata in ({"callback": lambda: None}, cyclic, {"opaque": object()}):
+            with self.assertRaisesRegex(ValueError, "plain data"):
+                watchdog.record_ping(HeartbeatPayload(id="worker", seq=2, metadata=metadata))
+            self.assertEqual((live.seq, live.last_ping_at, live.total_pings, len(events)), (1, old_time, 1, 1))
+        with self.assertRaisesRegex(ValueError, "plain data"):
+            store.register_or_update(HeartbeatPayload(id="unknown", metadata={"opaque": object()}))
+        self.assertIsNone(store.get("unknown"))
+        watchdog.record_ping(HeartbeatPayload(id="worker", seq=2, metadata={"nested": [{"progress": 2}]}))
+        self.assertEqual(live.seq, 2)
+
+
 class TestNotifiers(unittest.TestCase):
     def test_console_notifier(self):
         notifier = ConsoleNotifier(audible_bell=False)

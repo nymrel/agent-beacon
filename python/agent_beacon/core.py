@@ -6,7 +6,10 @@ Copyright (c) 2026 Nymrel / JalenBuilds LLC. MIT Licensed.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from copy import deepcopy
+from datetime import date, datetime, time as datetime_time, timezone
+from zoneinfo import ZoneInfo
 from enum import Enum
 import threading
 import time
@@ -33,6 +36,36 @@ class HeartbeatPayload:
     metrics: Dict[str, Any] = field(default_factory=dict)
     tags: Dict[str, str] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _clone_payload(payload: HeartbeatPayload) -> HeartbeatPayload:
+    """Copy transport-compatible data before any liveness record is changed."""
+    active: set[int] = set()
+
+    def clone(value: Any) -> Any:
+        if type(value) in (type(None), str, int, float, bool):
+            return value
+        # Built-in date/time values are immutable; preserve their local SDK
+        # value, with only known immutable timezone implementations.
+        if type(value) is date:
+            return value
+        if type(value) in (datetime, datetime_time) and (value.tzinfo is None or type(value.tzinfo) in (timezone, ZoneInfo)):
+            return value
+        if type(value) not in (dict, list, tuple) or id(value) in active:
+            raise ValueError("Heartbeat payload must contain plain data without cycles")
+        active.add(id(value))
+        try:
+            if type(value) is dict:
+                if any(type(key) is not str for key in value):
+                    raise ValueError("Heartbeat payload data keys must be strings")
+                return {key: clone(item) for key, item in value.items()}
+            if type(value) is tuple:
+                return tuple(clone(item) for item in value)
+            return [clone(item) for item in value]
+        finally:
+            active.remove(id(value))
+
+    return HeartbeatPayload(**{descriptor.name: clone(getattr(payload, descriptor.name)) for descriptor in fields(HeartbeatPayload)})
 
 
 @dataclass
@@ -108,6 +141,7 @@ class HeartbeatStore:
         self._lock = threading.RLock()
 
     def register_or_update(self, payload: HeartbeatPayload) -> tuple[AgentRecord, bool, Optional[AgentStatus], bool]:
+        payload = _clone_payload(payload)
         now = time.time()
         agent_id = payload.id.strip()
         if not agent_id:
@@ -278,99 +312,69 @@ class Watchdog:
         return self
 
     def record_ping(self, payload: HeartbeatPayload) -> AgentRecord:
-        record, is_new, prev_status, status_changed = self.store.register_or_update(payload)
-        now = time.time()
-
-        if is_new:
-            event = BeaconEvent(
-                type="agent:registered",
-                agent_id=record.id,
-                timestamp=now,
-                agent=record,
-            )
+        event: Optional[BeaconEvent] = None
+        # Capture the event in the same critical section as the transition.
+        # Observers are invoked only after releasing the store lock.
+        with self.store._lock:
+            record, is_new, prev_status, status_changed = self.store.register_or_update(payload)
+            now = time.time()
+            if is_new:
+                event = BeaconEvent("agent:registered", record.id, now, deepcopy(record))
+            elif status_changed:
+                if prev_status == AgentStatus.DEAD:
+                    event = BeaconEvent(
+                        "agent:recovered", record.id, now, deepcopy(record), prev_status,
+                        f"Agent '{record.name}' resumed heartbeats after dead state",
+                    )
+                elif record.status == AgentStatus.HEALTHY:
+                    event = BeaconEvent("agent:healthy", record.id, now, deepcopy(record), prev_status)
+        if event is not None:
             self._emit(event)
-        elif status_changed:
-            if prev_status == AgentStatus.DEAD:
-                event = BeaconEvent(
-                    type="agent:recovered",
-                    agent_id=record.id,
-                    timestamp=now,
-                    agent=record,
-                    previous_status=prev_status,
-                    reason=f"Agent '{record.name}' resumed heartbeats after dead state",
-                )
-                self._emit(event)
-            elif record.status == AgentStatus.HEALTHY:
-                event = BeaconEvent(
-                    type="agent:healthy",
-                    agent_id=record.id,
-                    timestamp=now,
-                    agent=record,
-                    previous_status=prev_status,
-                )
-                self._emit(event)
-
         return record
 
     def deregister(self, agent_id: str, reason: str = "Gracefully retired") -> Optional[AgentRecord]:
-        record = self.store.deregister(agent_id, reason)
-        if not record:
-            return None
-
-        event = BeaconEvent(
-            type="agent:deregistered",
-            agent_id=record.id,
-            timestamp=time.time(),
-            agent=record,
-            reason=reason,
-        )
+        with self.store._lock:
+            record = self.store.deregister(agent_id, reason)
+            if not record:
+                return None
+            event = BeaconEvent("agent:deregistered", record.id, time.time(), deepcopy(record), reason=reason)
         self._emit(event)
         return record
 
     def check_liveness(self) -> None:
-        now = time.time()
-        for record in self.store.list():
-            if record.status == AgentStatus.DEREGISTERED:
-                continue
-
-            elapsed = now - record.last_ping_at
-            dead_deadline = record.ttl_sec + record.grace_sec
-
-            if elapsed > dead_deadline:
-                if record.status != AgentStatus.DEAD:
-                    res = self.store.update_status(
-                        record.id,
-                        AgentStatus.DEAD,
-                        f"Dead-man's switch triggered: unresponsive for {int(elapsed)}s",
-                    )
-                    if res:
-                        record.consecutive_misses += 1
-                        event = BeaconEvent(
-                            type="agent:dead",
-                            agent_id=record.id,
-                            timestamp=now,
-                            agent=record,
-                            previous_status=res[1],
-                            reason=f"DEAD-MAN'S SWITCH: Agent '{record.name}' is dead ({int(elapsed)}s without ping)",
+        events: list[BeaconEvent] = []
+        with self.store._lock:
+            now = time.time()
+            for record in self.store.list():
+                if record.status == AgentStatus.DEREGISTERED:
+                    continue
+                elapsed = now - record.last_ping_at
+                dead_deadline = record.ttl_sec + record.grace_sec
+                if elapsed > dead_deadline:
+                    if record.status != AgentStatus.DEAD:
+                        res = self.store.update_status(
+                            record.id, AgentStatus.DEAD,
+                            f"Dead-man's switch triggered: unresponsive for {int(elapsed)}s",
                         )
-                        self._emit(event)
-            elif elapsed > record.ttl_sec:
-                if record.status == AgentStatus.HEALTHY:
-                    res = self.store.update_status(
-                        record.id,
-                        AgentStatus.DEGRADED,
-                        f"Missed TTL ({int(elapsed)}s > {int(record.ttl_sec)}s)",
-                    )
-                    if res:
-                        event = BeaconEvent(
-                            type="agent:degraded",
-                            agent_id=record.id,
-                            timestamp=now,
-                            agent=record,
-                            previous_status=res[1],
-                            reason=f"Agent '{record.name}' is DEGRADED. Last seen {int(elapsed)}s ago",
+                        if res:
+                            record.consecutive_misses += 1
+                            events.append(BeaconEvent(
+                                "agent:dead", record.id, now, deepcopy(record), res[1],
+                                f"DEAD-MAN'S SWITCH: Agent '{record.name}' is dead ({int(elapsed)}s without ping)",
+                            ))
+                elif elapsed > record.ttl_sec:
+                    if record.status == AgentStatus.HEALTHY:
+                        res = self.store.update_status(
+                            record.id, AgentStatus.DEGRADED,
+                            f"Missed TTL ({int(elapsed)}s > {int(record.ttl_sec)}s)",
                         )
-                        self._emit(event)
+                        if res:
+                            events.append(BeaconEvent(
+                                "agent:degraded", record.id, now, deepcopy(record), res[1],
+                                f"Agent '{record.name}' is DEGRADED. Last seen {int(elapsed)}s ago",
+                            ))
+        for event in events:
+            self._emit(event)
 
     def _run_loop(self) -> None:
         while self._running:
@@ -383,12 +387,12 @@ class Watchdog:
     def _emit(self, event: BeaconEvent) -> None:
         for listener in list(self._listeners):
             try:
-                listener(event)
+                listener(deepcopy(event))
             except Exception:
                 pass
 
         for notifier in list(self._notifiers):
             try:
-                notifier.notify(event)
+                notifier.notify(deepcopy(event))
             except Exception:
                 pass
