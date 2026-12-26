@@ -303,6 +303,24 @@ Returns fleet health status. Returns HTTP `200` if healthy, HTTP `503` if any ag
 ### `GET /events`
 Server-Sent Events (SSE) live stream broadcasting `agent:registered`, `agent:degraded`, `agent:dead`, `agent:recovered`, and `agent:deregistered` events in real-time.
 
+Events contain detached snapshots of the agent record at the time of the observed
+transition. A later heartbeat or a local observer editing its copy cannot rewrite
+a historical event. Local SDK listeners and notifiers receive independent copies;
+SDK store records remain live and must not be treated as historical receipts.
+A removed and re-registered worker cannot inherit an obsolete expiry from a prior
+identity. Python prepares a complete event snapshot before committing a liveness
+transition; a malformed direct live-record mutation cannot discard unrelated
+captured events or sibling deadline checks. Direct `check_liveness()` reports such
+unsupported input after dispatching independent valid observations.
+Heartbeat metrics and metadata accept plain data (as in the JSON transport);
+tags must be a mapping from strings to strings, verified before state changes.
+Local SDK timestamps also preserve JS `Date` or Python standard `date`/`datetime`/`time`
+values (including immutable file-backed standard `ZoneInfo`), though ISO 8601 strings remain portable for JSON transmission. Custom opaque
+objects, callbacks, and cycles accepted by earlier unchecked local inputs are now
+rejected before updating liveness, with an explicit error. Event
+observations do not prove task completion, delivery acknowledgement, or ordered
+arrival at external destinations. This remains an in-memory, pre-release tool.
+
 ---
 
 ## 🤖 Entity Metadata & AI Discoverability

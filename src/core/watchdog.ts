@@ -74,53 +74,48 @@ export class Watchdog extends EventEmitter {
   public recordPing(payload: HeartbeatPayload): AgentRecord {
     const result = this.store.registerOrUpdate(payload);
     const { record, isNew, previousStatus, statusChanged } = result;
+    const snapshot = structuredClone(record);
 
     const pingEvent: BeaconEvent = {
       type: 'ping',
       agentId: record.id,
       timestamp: Date.now(),
-      agent: record,
+      agent: snapshot,
       previousStatus
     };
-    this.emit('ping', pingEvent);
-    this.emit('event', pingEvent);
+    // Capture all events for this transition before any observer can reenter.
+    let transition: BeaconEvent | undefined;
 
     if (isNew) {
-      const regEvent: BeaconEvent = {
+      transition = {
         type: 'agent:registered',
         agentId: record.id,
         timestamp: Date.now(),
-        agent: record
+        agent: snapshot
       };
-      this.emit('agent:registered', regEvent);
-      this.emit('event', regEvent);
-      this.dispatchNotification(regEvent);
     } else if (statusChanged) {
       if (previousStatus === 'DEAD') {
-        const recoveredEvent: BeaconEvent = {
+        transition = {
           type: 'agent:recovered',
           agentId: record.id,
           timestamp: Date.now(),
-          agent: record,
+          agent: snapshot,
           previousStatus,
-          reason: `Agent '${record.name}' revived and resumed heartbeats`
+          reason: `Agent '${snapshot.name}' revived and resumed heartbeats`
         };
-        this.emit('agent:recovered', recoveredEvent);
-        this.emit('event', recoveredEvent);
-        this.dispatchNotification(recoveredEvent);
       } else if (record.status === 'HEALTHY') {
-        const healthyEvent: BeaconEvent = {
+        transition = {
           type: 'agent:healthy',
           agentId: record.id,
           timestamp: Date.now(),
-          agent: record,
+          agent: snapshot,
           previousStatus
         };
-        this.emit('agent:healthy', healthyEvent);
-        this.emit('event', healthyEvent);
       }
     }
 
+    this.publishEvent(pingEvent, false);
+    if (transition) this.publishEvent(transition, transition.type !== 'agent:healthy');
     return record;
   }
 
@@ -135,12 +130,10 @@ export class Watchdog extends EventEmitter {
       type: 'agent:deregistered',
       agentId: record.id,
       timestamp: Date.now(),
-      agent: record,
+      agent: structuredClone(record),
       reason
     };
-    this.emit('agent:deregistered', deregEvent);
-    this.emit('event', deregEvent);
-    this.dispatchNotification(deregEvent);
+    this.publishEvent(deregEvent, true);
 
     return record;
   }
@@ -153,8 +146,9 @@ export class Watchdog extends EventEmitter {
     const records = this.store.list();
 
     for (const record of records) {
-      // Skip already retired or deregistered agents
-      if (record.status === 'DEREGISTERED') {
+      // An earlier synchronous observer may remove/re-register this ID.
+      // Never apply a retained object's deadline to its replacement.
+      if (this.store.get(record.id) !== record || record.status === 'DEREGISTERED') {
         continue;
       }
 
@@ -168,21 +162,20 @@ export class Watchdog extends EventEmitter {
           const update = this.store.updateStatus(
             record.id,
             'DEAD',
-            `Missed heartbeat deadline: ${Math.round(elapsedMs / 1000)}s elapsed (TTL: ${Math.round(record.ttlMs / 1000)}s + Grace: ${Math.round(record.graceMs / 1000)}s)`
+            `Missed heartbeat deadline: ${Math.round(elapsedMs / 1000)}s elapsed (TTL: ${Math.round(record.ttlMs / 1000)}s + Grace: ${Math.round(record.graceMs / 1000)}s)`,
+            record
           );
           if (update) {
-            record.consecutiveMisses += 1;
+            update.record.consecutiveMisses += 1;
             const deadEvent: BeaconEvent = {
               type: 'agent:dead',
-              agentId: record.id,
+              agentId: update.record.id,
               timestamp: now,
-              agent: record,
+              agent: structuredClone(update.record),
               previousStatus: update.previousStatus,
               reason: `DEAD-MAN'S SWITCH TRIGGERED: Agent '${record.name}' (${record.id}) is unresponsive for ${Math.round(elapsedMs / 1000)}s.`
             };
-            this.emit('agent:dead', deadEvent);
-            this.emit('event', deadEvent);
-            this.dispatchNotification(deadEvent);
+            this.publishEvent(deadEvent, true);
           }
         }
       } else if (elapsedMs > ttlDeadline) {
@@ -191,31 +184,42 @@ export class Watchdog extends EventEmitter {
           const update = this.store.updateStatus(
             record.id,
             'DEGRADED',
-            `Missed regular TTL interval (${Math.round(elapsedMs / 1000)}s > ${Math.round(record.ttlMs / 1000)}s)`
+            `Missed regular TTL interval (${Math.round(elapsedMs / 1000)}s > ${Math.round(record.ttlMs / 1000)}s)`,
+            record
           );
           if (update) {
             const degradedEvent: BeaconEvent = {
               type: 'agent:degraded',
-              agentId: record.id,
+              agentId: update.record.id,
               timestamp: now,
-              agent: record,
+              agent: structuredClone(update.record),
               previousStatus: update.previousStatus,
               reason: `Agent '${record.name}' is DEGRADED. Last seen ${Math.round(elapsedMs / 1000)}s ago (Grace window closing in ${Math.round((deadDeadline - elapsedMs) / 1000)}s).`
             };
-            this.emit('agent:degraded', degradedEvent);
-            this.emit('event', degradedEvent);
-            this.dispatchNotification(degradedEvent);
+            this.publishEvent(degradedEvent, true);
           }
         }
       }
     }
   }
 
+  private publishEvent(event: BeaconEvent, notify: boolean): void {
+    // Preserve listener order, `this`, and once wrappers, but give each observer
+    // its own copy. EventEmitter.emit would otherwise share a mutable argument.
+    for (const channel of [event.type, 'event']) {
+      for (const listener of this.rawListeners(channel)) {
+        Reflect.apply(listener, this, [structuredClone(event)]);
+      }
+    }
+    if (notify) this.dispatchNotification(event);
+  }
+
   private dispatchNotification(event: BeaconEvent): void {
     for (const notifier of this.notifiers) {
-      // Fire-and-forget async execution with error isolation
+      const notification = structuredClone(event);
+      // Fire-and-forget; the detached event is captured before the microtask.
       Promise.resolve()
-        .then(() => notifier.notify(event))
+        .then(() => notifier.notify(notification))
         .catch((err) => {
           this.emit('error', new Error(`Notifier [${notifier.name}] failed on event ${event.type}: ${err instanceof Error ? err.message : String(err)}`));
         });

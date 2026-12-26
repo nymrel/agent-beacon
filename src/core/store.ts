@@ -6,6 +6,43 @@
 
 import { AgentRecord, AgentStatus, BeaconConfig, FleetSummary, HeartbeatPayload, StatusTransition } from './types.js';
 
+/** SDK heartbeat data must be detached plain data, just like its JSON transport. */
+function clonePayload(payload: HeartbeatPayload): HeartbeatPayload {
+  const active = new Set<object>();
+  const copy = (value: unknown): unknown => {
+    if (value === null || value === undefined || typeof value === 'string' ||
+        typeof value === 'number' || typeof value === 'boolean') return value;
+    if (typeof value !== 'object' || active.has(value)) {
+      throw new TypeError('Heartbeat payload must contain plain data without cycles');
+    }
+    const proto = Object.getPrototypeOf(value);
+    // Date is a longstanding JSON-serializable SDK value; keep its time value
+    // rather than coercing it or sharing a mutable Date instance.
+    if (proto === Date.prototype && Reflect.ownKeys(value).length === 0) {
+      return new Date(Date.prototype.getTime.call(value));
+    }
+    if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) {
+      throw new TypeError('Heartbeat payload must contain plain data');
+    }
+    active.add(value);
+    try {
+      const result: object = Array.isArray(value) ? new Array(value.length) : {};
+      for (const key of Reflect.ownKeys(value)) {
+        if (Array.isArray(value) && key === 'length') continue;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+        if (typeof key !== 'string' || !('value' in descriptor) || !descriptor.enumerable) {
+          throw new TypeError('Heartbeat payload must contain plain data properties');
+        }
+        Object.defineProperty(result, key, { value: copy(descriptor.value), enumerable: true, writable: true, configurable: true });
+      }
+      return result;
+    } finally {
+      active.delete(value);
+    }
+  };
+  return copy(payload) as HeartbeatPayload;
+}
+
 export interface UpdateResult {
   record: AgentRecord;
   isNew: boolean;
@@ -29,6 +66,8 @@ export class HeartbeatStore {
    * Register or refresh an agent record from a received heartbeat payload.
    */
   public registerOrUpdate(payload: HeartbeatPayload): UpdateResult {
+    // Reject unsupported local-only values before refreshing a liveness record.
+    payload = clonePayload(payload);
     const now = Date.now();
     const id = payload.id.trim();
     if (!id) {
@@ -118,9 +157,9 @@ export class HeartbeatStore {
   /**
    * Manually update the status of an agent (used by Watchdog).
    */
-  public updateStatus(agentId: string, newStatus: AgentStatus, reason?: string): { record: AgentRecord; previousStatus: AgentStatus } | null {
+  public updateStatus(agentId: string, newStatus: AgentStatus, reason?: string, expectedRecord?: AgentRecord): { record: AgentRecord; previousStatus: AgentStatus } | null {
     const record = this.records.get(agentId);
-    if (!record) return null;
+    if (!record || (expectedRecord && record !== expectedRecord)) return null;
 
     const previousStatus = record.status;
     if (previousStatus === newStatus) return null;

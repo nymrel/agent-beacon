@@ -38,11 +38,12 @@ export interface HeartbeatPayload {
     activeTasks?: number;
     tokensTotal?: number;
     stepIndex?: number;
+    /** Additional plain-data telemetry fields; no opaque objects or cycles. */
     [key: string]: unknown;
   };
   /** Arbitrary string tags (e.g. env=prod, model=gpt-5.6-sol, host=vps-1) */
   tags?: Record<string, string>;
-  /** Arbitrary metadata payload */
+  /** Arbitrary metadata keys with plain-data or Date values (no opaque objects or cycles). */
   metadata?: Record<string, unknown>;
 }
 
@@ -131,6 +132,6 @@ export interface PingClientOptions {
   autoMetrics?: boolean;
   /** Default tags */
   tags?: Record<string, string>;
-  /** Optional metadata */
+  /** Optional metadata with plain-data or Date values. */
   metadata?: Record<string, unknown>;
 }

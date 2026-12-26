@@ -6,7 +6,9 @@ Copyright (c) 2026 Nymrel / JalenBuilds LLC. MIT Licensed.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
+from datetime import date, datetime, time as datetime_time, timezone
+from zoneinfo import ZoneInfo
 from enum import Enum
 import threading
 import time
@@ -33,6 +35,45 @@ class HeartbeatPayload:
     metrics: Dict[str, Any] = field(default_factory=dict)
     tags: Dict[str, str] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _clone_data(value: Any, active: Optional[set[int]] = None) -> Any:
+    """Detach supported values without invoking custom copy/pickle hooks."""
+    if type(value) in (type(None), str, int, float, bool):
+        return value
+    # Exact standard temporal objects and supported timezones are immutable.
+    # ZoneInfo.from_file is valid but intentionally not picklable.
+    if type(value) is date:
+        return value
+    if type(value) in (datetime, datetime_time) and (value.tzinfo is None or type(value.tzinfo) in (timezone, ZoneInfo)):
+        return value
+    if active is None:
+        active = set()
+    if type(value) not in (dict, list, tuple) or id(value) in active:
+        raise ValueError("Heartbeat payload must contain plain data without cycles")
+    active.add(id(value))
+    try:
+        if type(value) is dict:
+            if any(type(key) is not str for key in value):
+                raise ValueError("Heartbeat payload data keys must be strings")
+            return {key: _clone_data(item, active) for key, item in value.items()}
+        if type(value) is tuple:
+            return tuple(_clone_data(item, active) for item in value)
+        return [_clone_data(item, active) for item in value]
+    finally:
+        active.remove(id(value))
+
+
+def _clone_tags(tags: Any) -> Dict[str, str]:
+    if type(tags) is not dict or any(type(key) is not str or type(value) is not str for key, value in tags.items()):
+        raise ValueError("Heartbeat tags must map strings to strings")
+    return dict(tags)
+
+
+def _clone_payload(payload: HeartbeatPayload) -> HeartbeatPayload:
+    data = {descriptor.name: _clone_data(getattr(payload, descriptor.name)) for descriptor in fields(HeartbeatPayload)}
+    data["tags"] = _clone_tags(data["tags"])
+    return HeartbeatPayload(**data)
 
 
 @dataclass
@@ -97,6 +138,29 @@ class BeaconEvent:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _clone_history(history: Any) -> List[StatusTransition]:
+    if type(history) is not list or any(
+        type(item) is not StatusTransition or type(item.timestamp) not in (int, float) or
+        type(item.from_status) is not AgentStatus or type(item.to_status) is not AgentStatus or
+        (item.reason is not None and type(item.reason) is not str)
+        for item in history
+    ):
+        raise ValueError("Unsupported live status history")
+    return [replace(item) for item in history]
+
+
+def _snapshot_record(record: AgentRecord) -> AgentRecord:
+    if (type(record.id) is not str or type(record.name) is not str or type(record.status) is not AgentStatus or
+            any(type(value) not in (int, float) for value in (record.last_ping_at, record.first_seen_at, record.ttl_sec, record.grace_sec)) or
+            any(type(value) is not int for value in (record.seq, record.consecutive_misses, record.total_pings))):
+        raise ValueError("Unsupported live liveness record fields")
+    return replace(record, last_payload=_clone_payload(record.last_payload), tags=_clone_tags(record.tags), history=_clone_history(record.history))
+
+
+def _snapshot_event(event: BeaconEvent) -> BeaconEvent:
+    return replace(event, agent=_snapshot_record(event.agent), metadata=_clone_data(event.metadata))
+
+
 class HeartbeatStore:
     """In-memory thread-safe storage for agent liveness records."""
 
@@ -107,110 +171,102 @@ class HeartbeatStore:
         self._records: Dict[str, AgentRecord] = {}
         self._lock = threading.RLock()
 
-    def register_or_update(self, payload: HeartbeatPayload) -> tuple[AgentRecord, bool, Optional[AgentStatus], bool]:
+    def _stage_ping(self, payload: HeartbeatPayload) -> tuple[Optional[AgentRecord], AgentRecord, bool, Optional[AgentStatus], bool]:
+        """Caller holds the store lock; prepare every field before publishing it."""
+        payload = _clone_payload(payload)
         now = time.time()
         agent_id = payload.id.strip()
         if not agent_id:
             raise ValueError("Heartbeat payload missing required non-empty 'id'")
-
         ttl_sec = payload.ttl_sec if payload.ttl_sec is not None else self.default_ttl_sec
         grace_sec = payload.grace_sec if payload.grace_sec is not None else self.default_grace_sec
         name = payload.name.strip() if payload.name and payload.name.strip() else agent_id
+        existing = self._records.get(agent_id)
+        target = AgentStatus.DEGRADED if payload.status == "degraded" else AgentStatus.HEALTHY
+        if existing is None:
+            staged = AgentRecord(
+                id=agent_id, name=name, status=target, last_ping_at=now, first_seen_at=now,
+                ttl_sec=ttl_sec, grace_sec=grace_sec, seq=payload.seq if payload.seq is not None else 1,
+                consecutive_misses=0, total_pings=1, last_payload=payload, tags=_clone_tags(payload.tags),
+                history=[StatusTransition(now, AgentStatus.DEREGISTERED, target, "Initial registration")],
+            )
+            return None, staged, True, None, True
+        previous = existing.status
+        changed = previous != target
+        tags = _clone_tags(existing.tags)
+        tags.update(payload.tags)
+        history = _clone_history(existing.history)
+        if changed:
+            history.append(StatusTransition(now, previous, target, "Agent revived" if previous == AgentStatus.DEAD else "Heartbeat received"))
+            if len(history) > self.history_limit:
+                history.pop(0)
+        staged = replace(
+            existing, name=name, status=target, last_ping_at=now, ttl_sec=ttl_sec, grace_sec=grace_sec,
+            seq=payload.seq if payload.seq is not None else existing.seq + 1, consecutive_misses=0,
+            total_pings=existing.total_pings + 1, last_payload=payload, tags=tags, history=history,
+        )
+        return existing, staged, False, previous, changed
 
+    def _commit_ping(self, existing: Optional[AgentRecord], staged: AgentRecord) -> AgentRecord:
+        if existing is None:
+            self._records[staged.id] = staged
+            return staged
+        # Keep the returned record and its live container identities compatible.
+        for descriptor in fields(AgentRecord):
+            field_name = descriptor.name
+            if field_name == "tags":
+                existing.tags.clear()
+                existing.tags.update(staged.tags)
+            elif field_name == "history":
+                existing.history[:] = staged.history
+            else:
+                setattr(existing, field_name, getattr(staged, field_name))
+        return existing
+
+    def register_or_update(self, payload: HeartbeatPayload) -> tuple[AgentRecord, bool, Optional[AgentStatus], bool]:
         with self._lock:
-            existing = self._records.get(agent_id)
-            if not existing:
-                initial_status = AgentStatus.DEGRADED if payload.status == "degraded" else AgentStatus.HEALTHY
-                record = AgentRecord(
-                    id=agent_id,
-                    name=name,
-                    status=initial_status,
-                    last_ping_at=now,
-                    first_seen_at=now,
-                    ttl_sec=ttl_sec,
-                    grace_sec=grace_sec,
-                    seq=payload.seq if payload.seq is not None else 1,
-                    consecutive_misses=0,
-                    total_pings=1,
-                    last_payload=payload,
-                    tags=dict(payload.tags),
-                    history=[
-                        StatusTransition(
-                            timestamp=now,
-                            from_status=AgentStatus.DEREGISTERED,
-                            to_status=initial_status,
-                            reason="Initial registration",
-                        )
-                    ],
-                )
-                self._records[agent_id] = record
-                return record, True, None, True
+            existing, staged, is_new, previous, changed = self._stage_ping(payload)
+            # Validate that a complete event snapshot would be possible before
+            # changing the live record, even for a direct store registration.
+            _snapshot_record(staged)
+            return self._commit_ping(existing, staged), is_new, previous, changed
 
-            previous_status = existing.status
-            target_status = AgentStatus.DEGRADED if payload.status == "degraded" else AgentStatus.HEALTHY
-            status_changed = previous_status != target_status
+    def _stage_status(self, record: AgentRecord, new_status: AgentStatus, reason: Optional[str], *, increment_miss: bool = False, retirement: bool = False) -> AgentRecord:
+        staged = _snapshot_record(record)
+        staged.history.append(StatusTransition(time.time(), staged.status, new_status, reason))
+        if not retirement and len(staged.history) > self.history_limit:
+            staged.history.pop(0)
+        staged.status = new_status
+        if increment_miss:
+            staged.consecutive_misses += 1
+        return staged
 
-            existing.name = name
-            existing.last_ping_at = now
-            existing.ttl_sec = ttl_sec
-            existing.grace_sec = grace_sec
-            existing.seq = payload.seq if payload.seq is not None else (existing.seq + 1)
-            existing.consecutive_misses = 0
-            existing.total_pings += 1
-            existing.last_payload = payload
-            if payload.tags:
-                existing.tags.update(payload.tags)
-
-            if status_changed:
-                existing.status = target_status
-                transition = StatusTransition(
-                    timestamp=now,
-                    from_status=previous_status,
-                    to_status=target_status,
-                    reason="Agent revived" if previous_status == AgentStatus.DEAD else "Heartbeat received",
-                )
-                existing.history.append(transition)
-                if len(existing.history) > self.history_limit:
-                    existing.history.pop(0)
-
-            return existing, False, previous_status, status_changed
+    @staticmethod
+    def _commit_status(record: AgentRecord, staged: AgentRecord) -> AgentRecord:
+        record.status = staged.status
+        record.consecutive_misses = staged.consecutive_misses
+        record.history[:] = staged.history
+        return record
 
     def update_status(self, agent_id: str, new_status: AgentStatus, reason: Optional[str] = None) -> Optional[tuple[AgentRecord, AgentStatus]]:
         with self._lock:
             record = self._records.get(agent_id)
             if not record or record.status == new_status:
                 return None
-
             previous = record.status
-            record.status = new_status
-            record.history.append(
-                StatusTransition(
-                    timestamp=time.time(),
-                    from_status=previous,
-                    to_status=new_status,
-                    reason=reason,
-                )
-            )
-            if len(record.history) > self.history_limit:
-                record.history.pop(0)
-            return record, previous
+            staged = self._stage_status(record, new_status, reason)
+            # No observer-visible mutation until the staged snapshot validates.
+            _snapshot_record(staged)
+            return self._commit_status(record, staged), previous
 
     def deregister(self, agent_id: str, reason: str = "Gracefully retired") -> Optional[AgentRecord]:
         with self._lock:
             record = self._records.get(agent_id)
             if not record:
                 return None
-            previous = record.status
-            record.status = AgentStatus.DEREGISTERED
-            record.history.append(
-                StatusTransition(
-                    timestamp=time.time(),
-                    from_status=previous,
-                    to_status=AgentStatus.DEREGISTERED,
-                    reason=reason,
-                )
-            )
-            return record
+            staged = self._stage_status(record, AgentStatus.DEREGISTERED, reason, retirement=True)
+            _snapshot_record(staged)
+            return self._commit_status(record, staged)
 
     def get(self, agent_id: str) -> Optional[AgentRecord]:
         with self._lock:
@@ -278,99 +334,72 @@ class Watchdog:
         return self
 
     def record_ping(self, payload: HeartbeatPayload) -> AgentRecord:
-        record, is_new, prev_status, status_changed = self.store.register_or_update(payload)
-        now = time.time()
-
-        if is_new:
-            event = BeaconEvent(
-                type="agent:registered",
-                agent_id=record.id,
-                timestamp=now,
-                agent=record,
-            )
+        event: Optional[BeaconEvent] = None
+        # Build the detached event before committing the live transition in
+        # the same critical section; invoke observers only after unlocking.
+        with self.store._lock:
+            existing, staged, is_new, prev_status, changed = self.store._stage_ping(payload)
+            snapshot = _snapshot_record(staged)
+            now = time.time()
+            if is_new:
+                event = BeaconEvent("agent:registered", staged.id, now, snapshot)
+            elif changed:
+                if prev_status == AgentStatus.DEAD:
+                    event = BeaconEvent("agent:recovered", staged.id, now, snapshot, prev_status,
+                                        f"Agent '{staged.name}' resumed heartbeats after dead state")
+                elif staged.status == AgentStatus.HEALTHY:
+                    event = BeaconEvent("agent:healthy", staged.id, now, snapshot, prev_status)
+            record = self.store._commit_ping(existing, staged)
+        if event is not None:
             self._emit(event)
-        elif status_changed:
-            if prev_status == AgentStatus.DEAD:
-                event = BeaconEvent(
-                    type="agent:recovered",
-                    agent_id=record.id,
-                    timestamp=now,
-                    agent=record,
-                    previous_status=prev_status,
-                    reason=f"Agent '{record.name}' resumed heartbeats after dead state",
-                )
-                self._emit(event)
-            elif record.status == AgentStatus.HEALTHY:
-                event = BeaconEvent(
-                    type="agent:healthy",
-                    agent_id=record.id,
-                    timestamp=now,
-                    agent=record,
-                    previous_status=prev_status,
-                )
-                self._emit(event)
-
         return record
 
     def deregister(self, agent_id: str, reason: str = "Gracefully retired") -> Optional[AgentRecord]:
-        record = self.store.deregister(agent_id, reason)
-        if not record:
-            return None
-
-        event = BeaconEvent(
-            type="agent:deregistered",
-            agent_id=record.id,
-            timestamp=time.time(),
-            agent=record,
-            reason=reason,
-        )
+        with self.store._lock:
+            record = self.store.get(agent_id)
+            if not record:
+                return None
+            staged = self.store._stage_status(record, AgentStatus.DEREGISTERED, reason, retirement=True)
+            event = BeaconEvent("agent:deregistered", staged.id, time.time(), _snapshot_record(staged), reason=reason)
+            self.store._commit_status(record, staged)
         self._emit(event)
         return record
 
     def check_liveness(self) -> None:
-        now = time.time()
-        for record in self.store.list():
-            if record.status == AgentStatus.DEREGISTERED:
-                continue
-
-            elapsed = now - record.last_ping_at
-            dead_deadline = record.ttl_sec + record.grace_sec
-
-            if elapsed > dead_deadline:
-                if record.status != AgentStatus.DEAD:
-                    res = self.store.update_status(
-                        record.id,
-                        AgentStatus.DEAD,
-                        f"Dead-man's switch triggered: unresponsive for {int(elapsed)}s",
-                    )
-                    if res:
-                        record.consecutive_misses += 1
-                        event = BeaconEvent(
-                            type="agent:dead",
-                            agent_id=record.id,
-                            timestamp=now,
-                            agent=record,
-                            previous_status=res[1],
-                            reason=f"DEAD-MAN'S SWITCH: Agent '{record.name}' is dead ({int(elapsed)}s without ping)",
-                        )
-                        self._emit(event)
-            elif elapsed > record.ttl_sec:
-                if record.status == AgentStatus.HEALTHY:
-                    res = self.store.update_status(
-                        record.id,
-                        AgentStatus.DEGRADED,
-                        f"Missed TTL ({int(elapsed)}s > {int(record.ttl_sec)}s)",
-                    )
-                    if res:
-                        event = BeaconEvent(
-                            type="agent:degraded",
-                            agent_id=record.id,
-                            timestamp=now,
-                            agent=record,
-                            previous_status=res[1],
-                            reason=f"Agent '{record.name}' is DEGRADED. Last seen {int(elapsed)}s ago",
-                        )
-                        self._emit(event)
+        events: list[BeaconEvent] = []
+        failures: list[Exception] = []
+        with self.store._lock:
+            now = time.time()
+            for record in self.store.list():
+                try:
+                    if record.status == AgentStatus.DEREGISTERED:
+                        continue
+                    elapsed = now - record.last_ping_at
+                    dead_deadline = record.ttl_sec + record.grace_sec
+                    if elapsed > dead_deadline and record.status != AgentStatus.DEAD:
+                        staged = self.store._stage_status(record, AgentStatus.DEAD,
+                            f"Dead-man's switch triggered: unresponsive for {int(elapsed)}s", increment_miss=True)
+                        event = BeaconEvent("agent:dead", staged.id, now, _snapshot_record(staged), record.status,
+                                            f"DEAD-MAN'S SWITCH: Agent '{staged.name}' is dead ({int(elapsed)}s without ping)")
+                    elif record.status == AgentStatus.HEALTHY and elapsed > record.ttl_sec:
+                        staged = self.store._stage_status(record, AgentStatus.DEGRADED,
+                            f"Missed TTL ({int(elapsed)}s > {int(record.ttl_sec)}s)")
+                        event = BeaconEvent("agent:degraded", staged.id, now, _snapshot_record(staged), record.status,
+                                            f"Agent '{staged.name}' is DEGRADED. Last seen {int(elapsed)}s ago")
+                    else:
+                        continue
+                    self.store._commit_status(record, staged)
+                    events.append(event)
+                except Exception as error:
+                    # A corrupt direct live-record mutation is unsupported.
+                    # Keep its transition uncommitted and let siblings progress.
+                    failures.append(error)
+        for event in events:
+            self._emit(event)
+        if failures:
+            if len(failures) == 1:
+                raise failures[0]
+            raise ExceptionGroup("Independent liveness records could not be checked", failures)
 
     def _run_loop(self) -> None:
         while self._running:
@@ -383,12 +412,12 @@ class Watchdog:
     def _emit(self, event: BeaconEvent) -> None:
         for listener in list(self._listeners):
             try:
-                listener(event)
+                listener(_snapshot_event(event))
             except Exception:
                 pass
 
         for notifier in list(self._notifiers):
             try:
-                notifier.notify(event)
+                notifier.notify(_snapshot_event(event))
             except Exception:
                 pass
