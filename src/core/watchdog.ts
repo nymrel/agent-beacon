@@ -146,8 +146,9 @@ export class Watchdog extends EventEmitter {
     const records = this.store.list();
 
     for (const record of records) {
-      // Skip already retired or deregistered agents
-      if (record.status === 'DEREGISTERED') {
+      // An earlier synchronous observer may remove/re-register this ID.
+      // Never apply a retained object's deadline to its replacement.
+      if (this.store.get(record.id) !== record || record.status === 'DEREGISTERED') {
         continue;
       }
 
@@ -161,15 +162,16 @@ export class Watchdog extends EventEmitter {
           const update = this.store.updateStatus(
             record.id,
             'DEAD',
-            `Missed heartbeat deadline: ${Math.round(elapsedMs / 1000)}s elapsed (TTL: ${Math.round(record.ttlMs / 1000)}s + Grace: ${Math.round(record.graceMs / 1000)}s)`
+            `Missed heartbeat deadline: ${Math.round(elapsedMs / 1000)}s elapsed (TTL: ${Math.round(record.ttlMs / 1000)}s + Grace: ${Math.round(record.graceMs / 1000)}s)`,
+            record
           );
           if (update) {
-            record.consecutiveMisses += 1;
+            update.record.consecutiveMisses += 1;
             const deadEvent: BeaconEvent = {
               type: 'agent:dead',
-              agentId: record.id,
+              agentId: update.record.id,
               timestamp: now,
-              agent: structuredClone(record),
+              agent: structuredClone(update.record),
               previousStatus: update.previousStatus,
               reason: `DEAD-MAN'S SWITCH TRIGGERED: Agent '${record.name}' (${record.id}) is unresponsive for ${Math.round(elapsedMs / 1000)}s.`
             };
@@ -182,14 +184,15 @@ export class Watchdog extends EventEmitter {
           const update = this.store.updateStatus(
             record.id,
             'DEGRADED',
-            `Missed regular TTL interval (${Math.round(elapsedMs / 1000)}s > ${Math.round(record.ttlMs / 1000)}s)`
+            `Missed regular TTL interval (${Math.round(elapsedMs / 1000)}s > ${Math.round(record.ttlMs / 1000)}s)`,
+            record
           );
           if (update) {
             const degradedEvent: BeaconEvent = {
               type: 'agent:degraded',
-              agentId: record.id,
+              agentId: update.record.id,
               timestamp: now,
-              agent: structuredClone(record),
+              agent: structuredClone(update.record),
               previousStatus: update.previousStatus,
               reason: `Agent '${record.name}' is DEGRADED. Last seen ${Math.round(elapsedMs / 1000)}s ago (Grace window closing in ${Math.round((deadDeadline - elapsedMs) / 1000)}s).`
             };

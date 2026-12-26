@@ -148,3 +148,36 @@ test('opaque or cyclic local metadata is rejected before any existing liveness m
   watchdog.recordPing({ id: 'worker', seq: 2, metadata: { nested: [{progress: 2}] } });
   assert.equal(live.seq, 2);
 });
+
+test('obsolete deadline cannot expire a removed and re-registered ID during another worker callback', () => {
+  const originalNow = Date.now;
+  try {
+    for (const delta of [1250, 2500]) {
+      for (const replace of [true, false]) {
+        let now = 100000; Date.now = () => now;
+        const store = new HeartbeatStore(), w = new Watchdog(store), expiry = [];
+        const old = {};
+        for (const id of ['a','b','c']) old[id] = w.recordPing({id,seq:1,ttlSec:1,graceSec:1});
+        const phase = delta > 2000 ? 'DEAD' : 'DEGRADED';
+        const trigger = delta > 2000 ? 'agent:dead' : 'agent:degraded';
+        w.on(trigger, event => {
+          expiry.push(event);
+          if (event.agentId === 'a') {
+            if (replace) store.remove('b');
+            w.recordPing({id:'b',seq:2,ttlSec:1,graceSec:1});
+          }
+        });
+        now += delta; w.checkLiveness();
+        assert.deepEqual(expiry.map(e=>[e.agentId,e.agent.status,e.agent.seq,e.agent.history.at(-1).to]), [['a',phase,1,phase],['c',phase,1,phase]]);
+        const live = store.get('b');
+        assert.equal(live.status, 'HEALTHY'); assert.equal(live.seq, 2); assert.equal(live.totalPings, replace ? 1 : 2);
+        assert.equal(store.get('c').status, phase);
+        if (replace) {
+          assert.notEqual(live, old.b);
+          assert.equal(store.updateStatus('b','DEAD','obsolete deadline',old.b),null);
+          assert.equal(store.get('b').status,'HEALTHY');
+        } else assert.equal(live, old.b);
+      }
+    }
+  } finally { Date.now = originalNow; }
+});

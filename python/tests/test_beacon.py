@@ -197,6 +197,88 @@ class TestWatchdog(unittest.TestCase):
         self.assertEqual(live.seq, 2)
 
 
+    def test_file_backed_timezone_survives_registration_recovery_and_each_batch_position(self):
+        from datetime import datetime
+        from io import BytesIO
+        from struct import pack
+        from zoneinfo import ZoneInfo
+        # Synthetic portable TZif v1, UTC, no transition table or system tzdata.
+        tzif = b"TZif\x00" + b"\x00" * 15 + pack(">6l", 0, 0, 0, 0, 1, 4) + pack(">lBB", 0, 0, 0) + b"UTC\x00"
+        zone = ZoneInfo.from_file(BytesIO(tzif), key="Synthetic/UTC")
+        timestamp = datetime(2026, 12, 25, 12, 34, 56, tzinfo=zone)
+        for selected in ("a", "b", "c"):
+            with self.subTest(selected=selected):
+                store = HeartbeatStore()
+                watchdog = Watchdog(store)
+                seen, notified = [], []
+                watchdog.add_listener(seen.append)
+                class Receiver:
+                    notify = staticmethod(notified.append)
+                watchdog.add_notifier(Receiver())
+                for worker in ("a", "b", "c"):
+                    meta = {"time": timestamp, "nested": ["initial"]} if worker == selected else {}
+                    watchdog.record_ping(HeartbeatPayload(id=worker, seq=1, ttl_sec=.1, grace_sec=.1, metadata=meta))
+                # Same-status refresh with a supported file-backed timezone.
+                watched = watchdog.record_ping(HeartbeatPayload(id=selected, seq=2, ttl_sec=.1, grace_sec=.1, metadata={"time": timestamp, "nested": ["refreshed"]}))
+                for worker in ("a", "b", "c"):
+                    store.get(worker).last_ping_at = time.time() - 1
+                watchdog.check_liveness()
+                dead = [e for e in seen if e.type == "agent:dead"]
+                self.assertEqual([e.agent_id for e in dead], ["a", "b", "c"])
+                self.assertTrue(all(e.agent.status == AgentStatus.DEAD for e in dead))
+                self.assertTrue(all(store.get(w).status == AgentStatus.DEAD for w in ("a", "b", "c")))
+                selected_event = next(e for e in dead if e.agent_id == selected)
+                self.assertEqual(selected_event.agent.last_payload.metadata["time"], timestamp)
+                self.assertEqual(selected_event.agent.last_payload.metadata["nested"], ["refreshed"])
+                selected_event.agent.last_payload.metadata["nested"].append("observer")
+                self.assertEqual(next(e for e in notified if e.type == "agent:dead" and e.agent_id == selected).agent.last_payload.metadata["nested"], ["refreshed"])
+                recovered = watchdog.record_ping(HeartbeatPayload(id=selected, seq=3, metadata={"time": timestamp}))
+                self.assertIs(watched, recovered)
+                self.assertEqual((recovered.status, recovered.seq), (AgentStatus.HEALTHY, 3))
+                self.assertEqual(seen[-1].type, "agent:recovered")
+                self.assertEqual(seen[-1].agent.last_payload.metadata["time"], timestamp)
+
+    def test_invalid_tag_container_or_values_never_partially_refresh_record(self):
+        store = HeartbeatStore()
+        watchdog = Watchdog(store)
+        events = []
+        watchdog.add_listener(events.append)
+        live = watchdog.record_ping(HeartbeatPayload(id="worker", seq=1, tags={"zone": "blue"}))
+        before = (live.status, live.last_ping_at, live.seq, live.total_pings, dict(live.tags), list(live.history))
+        for tags in (["malformed"], {"zone": 7}, None, {1: "blue"}):
+            for register in (watchdog.record_ping, lambda payload: store.register_or_update(payload)):
+                with self.assertRaises(ValueError):
+                    register(HeartbeatPayload(id="worker", seq=2, tags=tags, status="degraded"))
+                self.assertEqual((live.status, live.last_ping_at, live.seq, live.total_pings, live.tags, live.history), before)
+                self.assertEqual(len(events), 1)
+                with self.assertRaises(ValueError):
+                    register(HeartbeatPayload(id="missing", tags=tags))
+                self.assertIsNone(store.get("missing"))
+        watchdog.record_ping(HeartbeatPayload(id="worker", seq=2, tags={"zone": "green"}))
+        self.assertEqual((live.seq, live.tags["zone"]), (2, "green"))
+
+    def test_unsupported_direct_corruption_does_not_discard_independent_expiry_events(self):
+        store = HeartbeatStore()
+        watchdog = Watchdog(store)
+        seen = []
+        watchdog.add_listener(seen.append)
+        for name in ("a", "b", "c"):
+            live = watchdog.record_ping(HeartbeatPayload(id=name, seq=1, ttl_sec=.1, grace_sec=.1))
+            live.last_ping_at = time.time() - 1
+        # Deliberately violate the documented plain-data contract through the
+        # exposed live record; expiry must isolate the malformed worker.
+        corrupted = store.get("b")
+        corrupted.last_payload.metadata["invalid"] = object()
+        with self.assertRaisesRegex(ValueError, "plain data"):
+            watchdog.check_liveness()
+        self.assertEqual([e.agent_id for e in seen if e.type == "agent:dead"], ["a", "c"])
+        self.assertEqual((corrupted.status, corrupted.consecutive_misses, len(corrupted.history)), (AgentStatus.HEALTHY, 0, 1))
+        self.assertEqual(store.get("a").status, AgentStatus.DEAD)
+        self.assertEqual(store.get("c").status, AgentStatus.DEAD)
+        self.assertIs(watchdog.record_ping(HeartbeatPayload(id="b", seq=2)), corrupted)
+        self.assertEqual(corrupted.seq, 2)
+
+
 class TestNotifiers(unittest.TestCase):
     def test_console_notifier(self):
         notifier = ConsoleNotifier(audible_bell=False)

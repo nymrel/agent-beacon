@@ -157,9 +157,9 @@ export class HeartbeatStore {
   /**
    * Manually update the status of an agent (used by Watchdog).
    */
-  public updateStatus(agentId: string, newStatus: AgentStatus, reason?: string): { record: AgentRecord; previousStatus: AgentStatus } | null {
+  public updateStatus(agentId: string, newStatus: AgentStatus, reason?: string, expectedRecord?: AgentRecord): { record: AgentRecord; previousStatus: AgentStatus } | null {
     const record = this.records.get(agentId);
-    if (!record) return null;
+    if (!record || (expectedRecord && record !== expectedRecord)) return null;
 
     const previousStatus = record.status;
     if (previousStatus === newStatus) return null;
